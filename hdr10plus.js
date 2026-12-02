@@ -7,9 +7,9 @@
     if (window.Lampa && Lampa.Manifest) {
         Lampa.Manifest.plugins = {
             type: 'other',
-            version: '2.0.0',
+            version: '2.1.0',
             name: 'HDR10+ и Макс. качество',
-            description: 'Поиск раздач HDR10+ и максимального качества/битрейта для TorrServer',
+            description: 'Приоритет HDR10+, затем максимальный вес и битрейт для TorrServer',
             component: 'hdr10plus_torrents'
         };
     }
@@ -53,34 +53,41 @@
         return tags.join(' • ');
     }
 
-    function scoreQuality(item) {
+    function isAcceptableQuality(item) {
         var title = item.Title || '';
-        if (BAD_RE.test(title)) return -1;
+        if (BAD_RE.test(title)) return false;
+        if (HDR10PLUS_RE.test(title)) return true;
 
         var isUHD = UHD_RE.test(title);
         var isFHD = FHD_RE.test(title);
         var isRemux = REMUX_RE.test(title);
-        var isWebDL = WEBDL_RE.test(title);
         var isRip = RIP_RE.test(title);
         var sizeGb = (item.Size || 0) / (1024 * 1024 * 1024);
-        var seeds = item.Seeders || 0;
 
-        if (!isUHD && !isFHD && !isRemux) return -1;
-        if (isRip && !isUHD && sizeGb < 8) return -1;
+        if (!isUHD && !isFHD && !isRemux) return false;
+        if (isRip && !isUHD && sizeGb < 8) return false;
 
-        var tier = 0;
-        if (isUHD && isRemux) tier = 6000;
-        else if (isUHD && isWebDL) tier = 5000;
-        else if (isUHD) tier = 4500;
-        else if (isFHD && isRemux) tier = 3500;
-        else if (isFHD && isWebDL) tier = 2500;
-        else if (isFHD) tier = 1500;
-        else if (isRemux) tier = 1000;
+        return true;
+    }
 
-        var seedBonus = seeds > 0 ? 500 : -3000;
-        var sizeScore = Math.min(sizeGb, 200) * 5;
+    function compareTorrents(a, b) {
+        // 1. Приоритет HDR10+
+        var aHdr = HDR10PLUS_RE.test(a.Title || '') ? 1 : 0;
+        var bHdr = HDR10PLUS_RE.test(b.Title || '') ? 1 : 0;
+        if (bHdr !== aHdr) return bHdr - aHdr;
 
-        return tier + seedBonus + sizeScore;
+        // 2. Живые раздачи (сиды > 0) выше мёртвых
+        var aAlive = (a.Seeders || 0) > 0 ? 1 : 0;
+        var bAlive = (b.Seeders || 0) > 0 ? 1 : 0;
+        if (bAlive !== aAlive) return bAlive - aAlive;
+
+        // 3. Вес файла (размер) по убыванию
+        var aSize = a.Size || 0;
+        var bSize = b.Size || 0;
+        if (bSize !== aSize) return bSize - aSize;
+
+        // 4. При равном весе — больше сидов
+        return (b.Seeders || 0) - (a.Seeders || 0);
     }
 
     function getParserBase() {
@@ -144,21 +151,14 @@
 
                         if (mode === 'hdr10plus') {
                             if (!HDR10PLUS_RE.test(title)) continue;
-                            var qScore = scoreQuality(item);
-                            item._sortScore = qScore >= 0 ? qScore : ((item.Seeders || 0) > 0 ? 100 : -1000);
                             list.push(item);
                         } else {
-                            var mqScore = scoreQuality(item);
-                            if (mqScore < 0) continue;
-                            item._sortScore = mqScore;
+                            if (!isAcceptableQuality(item)) continue;
                             list.push(item);
                         }
                     }
 
-                    list.sort(function (a, b) {
-                        if (b._sortScore !== a._sortScore) return b._sortScore - a._sortScore;
-                        return (b.Size || 0) - (a.Size || 0);
-                    });
+                    list.sort(compareTorrents);
 
                     if (list.length) {
                         self.build(list);
@@ -254,4 +254,110 @@
                         Navigator.move('right');
                     },
                     up: function () {
-                        if (Navigator
+                        if (Navigator.canmove('up')) Navigator.move('up');
+                        else Lampa.Controller.toggle('head');
+                    },
+                    down: function () {
+                        if (Navigator.canmove('down')) Navigator.move('down');
+                    },
+                    back: function () {
+                        Lampa.Activity.backward();
+                    }
+                });
+
+                Lampa.Controller.toggle('content');
+            };
+
+            this.pause = function () {};
+            this.stop = function () {};
+            this.render = function () {
+                return html;
+            };
+            this.destroy = function () {
+                network.clear();
+                scroll.destroy();
+                html.remove();
+            };
+        };
+    }
+
+    function addMovieButtons(render, movie) {
+        if (!render || !render.length) return;
+
+        var torrentBtn = render.find('.view--torrent');
+        if (!torrentBtn.length) return;
+
+        if (!render.find('.view--maxquality').length) {
+            var mqBtn = $(
+                '<div class="full-start__button selector view--maxquality">' +
+                    '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">' +
+                        '<path d="M12 3L14.8 8.7L21 9.6L16.5 14L17.6 20.2L12 17.3L6.4 20.2L7.5 14L3 9.6L9.2 8.7L12 3Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>' +
+                    '</svg>' +
+                    '<span>Макс. качество</span>' +
+                '</div>'
+            );
+
+            mqBtn.on('hover:enter', function () {
+                Lampa.Activity.push({
+                    url: '',
+                    title: 'Макс. качество: ' + (movie.title || movie.name || ''),
+                    component: 'maxquality_torrents',
+                    movie: movie,
+                    page: 1
+                });
+            });
+
+            torrentBtn.after(mqBtn);
+        }
+
+        if (!render.find('.view--hdr10plus').length) {
+            var hdrBtn = $(
+                '<div class="full-start__button selector view--hdr10plus">' +
+                    '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">' +
+                        '<rect x="2" y="5" width="20" height="14" rx="3" stroke="currentColor" stroke-width="2"/>' +
+                        '<path d="M6 15V9M6 12H10M10 15V9M14 12H18M16 10V14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>' +
+                    '</svg>' +
+                    '<span>HDR10+</span>' +
+                '</div>'
+            );
+
+            hdrBtn.on('hover:enter', function () {
+                Lampa.Activity.push({
+                    url: '',
+                    title: 'HDR10+: ' + (movie.title || movie.name || ''),
+                    component: 'hdr10plus_torrents',
+                    movie: movie,
+                    page: 1
+                });
+            });
+
+            torrentBtn.after(hdrBtn);
+        }
+    }
+
+    function startPlugin() {
+        Lampa.Component.add('hdr10plus_torrents', createTorrentComponent('hdr10plus'));
+        Lampa.Component.add('maxquality_torrents', createTorrentComponent('maxquality'));
+
+        Lampa.Listener.follow('full', function (e) {
+            if (e.type === 'complite') {
+                addMovieButtons(e.object.activity.render(), e.data.movie);
+            }
+        });
+
+        try {
+            var active = Lampa.Activity.active();
+            if (active && active.component === 'full' && active.card) {
+                addMovieButtons(active.activity.render(), active.card);
+            }
+        } catch (err) {}
+    }
+
+    if (window.appready) {
+        startPlugin();
+    } else if (window.Lampa && Lampa.Listener) {
+        Lampa.Listener.follow('app', function (e) {
+            if (e.type === 'ready') startPlugin();
+        });
+    }
+})();
